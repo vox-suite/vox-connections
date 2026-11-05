@@ -367,7 +367,12 @@ impl FreshConnectionsService {
                 let setup_id = sqlx::query_scalar::<_, Uuid>("INSERT INTO vox_connection_setups(user_id,connector_id,state_token,verifier_ciphertext,redirect_uri,consented_at) VALUES($1,'gmail',$2,$3,$4,now()) RETURNING id")
                     .bind(user_id).bind(&state_token).bind(verifier_cipher).bind(&redirect_uri).fetch_one(&mut *tx).await?;
                 tx.commit().await?;
-                let auth_url = crate::providers::gmail::build_auth_url(client_id, &redirect_uri, &state_token, &verifier);
+                let auth_url = crate::providers::gmail::build_auth_url(
+                    client_id,
+                    &redirect_uri,
+                    &state_token,
+                    &verifier,
+                );
                 Ok(StartConnectionResponse {
                     setup_id: Some(setup_id),
                     connection_id: None,
@@ -932,17 +937,33 @@ impl FreshConnectionsService {
         .execute(&mut *tx)
         .await?;
 
-        let watch_meta = if let Some(topic) = std::env::var("GMAIL_PUBSUB_TOPIC").ok().filter(|topic| !topic.trim().is_empty()) {
-            match gmail_client.setup_watch(&tokens.access_token,topic.trim()).await {
-                Ok(watch) => json!({"watch_history_id":watch.history_id,"watch_expiration":watch.expiration,"watch_delivery_state":"active"}),
+        let watch_meta = if let Some(topic) = std::env::var("GMAIL_PUBSUB_TOPIC")
+            .ok()
+            .filter(|topic| !topic.trim().is_empty())
+        {
+            match gmail_client
+                .setup_watch(&tokens.access_token, topic.trim())
+                .await
+            {
+                Ok(watch) => {
+                    json!({"watch_history_id":watch.history_id,"watch_expiration":watch.expiration,"watch_delivery_state":"active"})
+                }
                 Err(_) => {
                     tracing::warn!(%connection_id,"Gmail live watch registration failed");
                     json!({"watch_delivery_state":"failed","watch_failure_code":"watch_registration_failed"})
                 }
             }
-        } else { json!({"watch_delivery_state":"reconciliation_only","watch_failure_code":"watch_not_configured"}) };
-        sqlx::query("UPDATE vox_connections SET metadata=metadata || $1 WHERE id=$2 AND user_id=$3")
-            .bind(watch_meta).bind(connection_id).bind(user_id).execute(&mut *tx).await?;
+        } else {
+            json!({"watch_delivery_state":"reconciliation_only","watch_failure_code":"watch_not_configured"})
+        };
+        sqlx::query(
+            "UPDATE vox_connections SET metadata=metadata || $1 WHERE id=$2 AND user_id=$3",
+        )
+        .bind(watch_meta)
+        .bind(connection_id)
+        .bind(user_id)
+        .execute(&mut *tx)
+        .await?;
 
         tx.commit().await?;
         Ok(connection_id)
@@ -1034,7 +1055,9 @@ impl FreshConnectionsService {
             .ok()
             .filter(|t| !t.trim().is_empty());
         let Some(topic_name) = topic else {
-            return Err(FreshConnectionError::Provider("Gmail live notification topic is not configured".into()));
+            return Err(FreshConnectionError::Provider(
+                "Gmail live notification topic is not configured".into(),
+            ));
         };
 
         let tokens = self.get_gmail_tokens(user_id, connection_id).await?;
@@ -2106,7 +2129,16 @@ impl FreshConnectionsService {
     ) -> Result<Value, FreshConnectionError> {
         let (items, skipped) = crate::providers::personal::parse_youtube_history(&history)?;
         let snapshot = json!({"watch_history":items.iter().rev().take(100).collect::<Vec<_>>(),"source":"google_takeout","complete":false});
-        self.import_takeout(user_id, "youtube_history", "Google Takeout watch history", consent, items, skipped, snapshot).await
+        self.import_takeout(
+            user_id,
+            "youtube_history",
+            "Google Takeout watch history",
+            consent,
+            items,
+            skipped,
+            snapshot,
+        )
+        .await
     }
 
     pub async fn import_maps_timeline(
@@ -2117,7 +2149,16 @@ impl FreshConnectionsService {
     ) -> Result<Value, FreshConnectionError> {
         let (items, skipped) = crate::providers::personal::parse_maps_timeline(&history)?;
         let snapshot = json!({"visits":items.iter().rev().take(100).collect::<Vec<_>>(),"source":"google_takeout","complete":false});
-        self.import_takeout(user_id, "maps_timeline", "Google Maps Timeline", consent, items, skipped, snapshot).await
+        self.import_takeout(
+            user_id,
+            "maps_timeline",
+            "Google Maps Timeline",
+            consent,
+            items,
+            skipped,
+            snapshot,
+        )
+        .await
     }
 
     async fn import_takeout(
@@ -2145,7 +2186,14 @@ impl FreshConnectionsService {
             .bind(format!("setup:{user_id}:{connector}"))
             .execute(&mut *tx)
             .await?;
-        let id:Uuid=sqlx::query_scalar(INSERT_SQL).bind(user_id).bind(user_id.to_string()).bind(json!({"auth_type":"import","snapshot":snapshot})).bind(connector).bind(display).fetch_one(&mut *tx).await?;
+        let id: Uuid = sqlx::query_scalar(INSERT_SQL)
+            .bind(user_id)
+            .bind(user_id.to_string())
+            .bind(json!({"auth_type":"import","snapshot":snapshot}))
+            .bind(connector)
+            .bind(display)
+            .fetch_one(&mut *tx)
+            .await?;
         let imported = self
             .ingestor
             .personal_activity(&mut tx, user_id, id, connector, &items)
