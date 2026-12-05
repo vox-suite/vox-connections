@@ -71,7 +71,7 @@ impl FieldType {
                 .then(|| text.to_owned())
             }
             Self::TimeZone => Some(text.parse::<chrono_tz::Tz>().ok()?.name().to_owned()),
-            Self::Boolean | Self::Float => None,
+            Self::Boolean | Self::Float | Self::Object | Self::List | Self::RecordRef => None,
         }
     }
 }
