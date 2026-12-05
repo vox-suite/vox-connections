@@ -9,6 +9,7 @@ fn field(kind: FieldType, required: bool, nullable: bool) -> Field {
         required,
         nullable,
         meaning: None,
+        choices: Vec::new(),
     }
 }
 

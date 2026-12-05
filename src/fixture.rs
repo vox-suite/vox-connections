@@ -18,6 +18,7 @@ pub fn playback_manifest() -> Manifest {
                         required: true,
                         nullable: false,
                         meaning: None,
+                        choices: Vec::new(),
                     },
                 ),
                 (
@@ -27,6 +28,7 @@ pub fn playback_manifest() -> Manifest {
                         required: true,
                         nullable: false,
                         meaning: Some("occurred_at".into()),
+                        choices: Vec::new(),
                     },
                 ),
             ]

@@ -1,6 +1,6 @@
 # Vox data types
 
-This is the backend contract for the values a Vox module declares in a resource. The display and edit columns describe how future clients can use the contract. The current storage implementation supports the six rows marked **Implemented**.
+This is the backend contract for the values a Vox module declares in a resource. The display and edit columns describe how future clients can use the contract. The current storage implementation supports the 18 rows marked **Implemented**.
 
 ## A field has three parts
 
@@ -18,13 +18,13 @@ Vox Connections owns the type vocabulary and canonical wire validation. Vox Core
 | `boolean` **Implemented** | `true` | `boolean` | On/off or yes/no label | Switch or checkbox. An unset nullable value stays distinct from false. |
 | `integer` **Implemented** | `"9223372036854775807"` | `bigint` | Localized whole number | Whole-number input preserving all 64 bits |
 | `decimal` **Implemented** | `"12.5"` | `numeric` | Localized exact value with field-defined precision | Decimal input preserving precision. The existing Rust Decimal codec bounds the supported range. |
-| `float` | `23.45` | `double precision` | Rounded value with field-defined precision | Numeric input or slider on a bounded field. Accept finite values only. |
+| `float` **Implemented** | `23.45` | `double precision` | Rounded value with field-defined precision | Numeric input or slider on a bounded field. Accept finite values only. |
 | `id` **Implemented** | `"05380986-3884-46ec-a245-899810e1158a"` | `uuid` | Short ID with copy action | Read-only default for generated identity. Validate UUID on editable fields. |
 | `instant` **Implemented** | `"2026-12-05T03:00:00Z"` | `timestamptz` | Date and time in an explicitly chosen display zone | Date and time picker with explicit zone interpretation. The wire uses an offset on input and UTC on output, to microsecond precision. |
-| `date` | `"2026-12-05"` | `date` | Localized calendar date | Date picker without time-zone conversion |
-| `time` | `"08:30:00"` | `time without time zone` | Localized clock time | Clock input without a date or zone |
-| `local_datetime` | `"2026-12-05T08:30:00"` | `timestamp without time zone` | Wall-clock date and time | Date and time controls. A separate zone is required to resolve it to an instant. |
-| `duration` | `"180000000"` for three minutes | `bigint` in microseconds | Elapsed time in appropriate units | Duration input with unit labels. Calendar-relative offsets use a schedule object. |
+| `date` **Implemented** | `"2026-12-05"` | `date` | Localized calendar date | Date picker without time-zone conversion |
+| `time` **Implemented** | `"08:30:00"` | `time without time zone` | Localized clock time | Clock input without a date or zone |
+| `local_datetime` **Implemented** | `"2026-12-05T08:30:00"` | `timestamp without time zone` | Wall-clock date and time | Date and time controls. A separate zone is required to resolve it to an instant. |
+| `duration` **Implemented** | `"180000000"` for three minutes | `bigint` in microseconds | Elapsed time in appropriate units | Duration input with unit labels. Calendar-relative offsets use a schedule object. |
 
 The integer and decimal encodings use strings for exact round-trips through JavaScript and other JSON clients. A float is appropriate for approximate measurements. Preserve an original time zone in a separate field when it matters. For recurring local schedules, store local time and an IANA zone. Converting ambiguous or nonexistent wall times requires an explicit policy. [RFC 8259 numbers](https://www.rfc-editor.org/rfc/rfc8259#section-6) · [PostgreSQL numeric types](https://www.postgresql.org/docs/17/datatype-numeric.html) · [PostgreSQL date and time](https://www.postgresql.org/docs/17/datatype-datetime.html)
 
@@ -34,13 +34,15 @@ These types share the text codec. Each adds a validator and a default interpreta
 
 | Vox type | JSON example | Postgres | Display later | Edit later |
 | --- | --- | --- | --- | --- |
-| `choice` | `"playing"` | `text` | Manifest label or status badge | Select from stable option IDs with human-readable labels |
-| `color` | `"#FF8800"` | `text` | sRGB swatch with text or hex value | Color picker with hex input. Start with six-digit RGB and uppercase normalization. |
-| `url` | `"https://example.com/track"` | `text` | Safe, descriptive web link | URL input. Limit this type to HTTP(S). |
-| `email` | `"listener@example.com"` | `text` | Email text with optional copy action | Email input with syntax validation |
-| `phone` | `"+14155550123"` | `text` | Localized number with copy action | Phone input with a country selector. Normalize to E.164 when the region is known. |
-| `time_zone` | `"Asia/Kolkata"` | `text` | Zone label and applicable UTC offset when an instant is known | Searchable picker over IANA time-zone identifiers |
-| `markdown` | `"## Notes"` | `text` | Sanitized formatted text | Markdown text editor with preview |
+| `choice` **Implemented** | `"playing"` | `text` | Manifest label or status badge | Select from stable option IDs with human-readable labels |
+| `color` **Implemented** | `"#FF8800"` | `text` | sRGB swatch with text or hex value | Color picker with hex input. Start with six-digit RGB and uppercase normalization. |
+| `url` **Implemented** | `"https://example.com/track"` | `text` | Safe, descriptive web link | URL input. Limit this type to HTTP(S). |
+| `email` **Implemented** | `"listener@example.com"` | `text` | Email text with optional copy action | Email input with syntax validation |
+| `phone` **Implemented** | `"+14155550123"` | `text` | Localized number with copy action | Phone input with a country selector. Normalize to E.164 when the region is known. |
+| `time_zone` **Implemented** | `"Asia/Kolkata"` | `text` | Zone label and applicable UTC offset when an instant is known | Searchable picker over IANA time-zone identifiers |
+| `markdown` **Implemented** | `"## Notes"` | `text` | Sanitized formatted text | Markdown text editor with preview |
+
+A `choice` field declares a nonempty `choices` list of distinct `{id,label}` pairs. A value stores the ID. URL values use HTTP(S) and exclude credentials. Phone inputs must already be in international `+` form. Email and phone validation check syntax.
 
 `provider_key` stays text when a provider assigns an arbitrary identifier. Postal codes and similar values also use text, preserving leading zeroes. Named time zones are validated with the IANA database. [IANA time zones](https://www.iana.org/time-zones)
 

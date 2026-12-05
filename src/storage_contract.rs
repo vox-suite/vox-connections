@@ -1,7 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use chrono::{DateTime, SecondsFormat, Utc};
-use rust_decimal::Decimal;
+use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use uuid::Uuid;
@@ -56,6 +55,15 @@ pub struct Field {
     pub nullable: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub meaning: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub choices: Vec<ChoiceOption>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ChoiceOption {
+    pub id: String,
+    pub label: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -67,6 +75,18 @@ pub enum FieldType {
     Decimal,
     Id,
     Instant,
+    Float,
+    Date,
+    Time,
+    LocalDatetime,
+    Duration,
+    Choice,
+    Color,
+    Url,
+    Email,
+    Phone,
+    TimeZone,
+    Markdown,
 }
 
 fn valid_name(name: &str) -> bool {
@@ -99,7 +119,7 @@ impl Resource {
         if !valid_name(&self.name) || self.version < 1 || self.fields.len() > 128 {
             return Err(StorageError::Invalid("invalid resource declaration".into()));
         }
-        for name in self.fields.keys() {
+        for (name, field) in &self.fields {
             if !valid_name(name)
                 || matches!(
                     name.as_str(),
@@ -121,6 +141,9 @@ impl Resource {
             {
                 return Err(StorageError::Invalid(format!("invalid field name {name}")));
             }
+            field
+                .validate_choices()
+                .map_err(|reason| StorageError::Invalid(format!("{name}: {reason}")))?;
         }
         Ok(())
     }
@@ -134,10 +157,19 @@ impl Resource {
             if value.is_null() && field.nullable {
                 continue;
             }
-            *value = field
+            let normalized = field
                 .kind
                 .normalize(value)
                 .ok_or_else(|| StorageError::Invalid(format!("invalid value for {name}")))?;
+            if field.kind == FieldType::Choice
+                && !field
+                    .choices
+                    .iter()
+                    .any(|choice| normalized.as_str() == Some(choice.id.as_str()))
+            {
+                return Err(StorageError::Invalid(format!("invalid choice for {name}")));
+            }
+            *value = normalized;
         }
         for (name, field) in &self.fields {
             if !data.contains_key(name) {
@@ -153,40 +185,33 @@ impl Resource {
     }
 }
 
-impl FieldType {
-    fn normalize(self, value: &Value) -> Option<Value> {
-        match self {
-            Self::Text => value
-                .as_str()
-                .filter(|text| !text.contains('\0'))
-                .map(Value::from),
-            Self::Boolean => value.as_bool().map(Value::from),
-            Self::Integer => Some(Value::from(
-                value.as_str()?.parse::<i64>().ok()?.to_string(),
-            )),
-            Self::Decimal => Some(Value::from(
-                Decimal::from_str_exact(value.as_str()?)
-                    .ok()?
-                    .normalize()
-                    .to_string(),
-            )),
-            Self::Id => Some(Value::from(
-                Uuid::parse_str(value.as_str()?).ok()?.to_string(),
-            )),
-            Self::Instant => {
-                let timestamp = DateTime::parse_from_rfc3339(value.as_str()?).ok()?;
-                if timestamp.timestamp_subsec_nanos() % 1000 != 0
-                    || timestamp.timestamp_subsec_nanos() >= 1_000_000_000
-                {
-                    return None;
-                }
-                Some(Value::from(
-                    timestamp
-                        .with_timezone(&Utc)
-                        .to_rfc3339_opts(SecondsFormat::AutoSi, true),
-                ))
+impl Field {
+    fn validate_choices(&self) -> std::result::Result<(), &'static str> {
+        if self.kind != FieldType::Choice {
+            return if self.choices.is_empty() {
+                Ok(())
+            } else {
+                Err("only choice fields accept choices")
+            };
+        }
+        if self.choices.is_empty() {
+            return Err("choice fields require options");
+        }
+        let mut ids = BTreeSet::new();
+        for choice in &self.choices {
+            if choice.id.is_empty()
+                || !choice
+                    .id
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"_-.".contains(&byte))
+                || choice.label.trim().is_empty()
+                || choice.label.contains('\0')
+                || !ids.insert(&choice.id)
+            {
+                return Err("choice options require distinct IDs and nonempty labels");
             }
         }
+        Ok(())
     }
 }
 
