@@ -1,3 +1,5 @@
-pub mod accounts;
-pub mod crypto;
-pub mod providers;
+mod storage_contract;
+pub use storage_contract::*;
+
+#[cfg(feature = "test-support")]
+pub mod fixture;
