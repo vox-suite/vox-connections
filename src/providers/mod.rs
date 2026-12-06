@@ -1,3 +1,5 @@
+pub mod devrev;
+pub mod google;
 pub mod playstation;
 pub mod spotify;
 
