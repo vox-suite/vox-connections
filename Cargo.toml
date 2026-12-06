@@ -8,6 +8,7 @@ async-trait = "0.1"
 base64 = "0.23.1"
 chrono = { version = "0.4", features = ["serde"] }
 chrono-tz = "0.10"
+csv = "1.4.0"
 email_address = { version = "0.2.10", default-features = false, features = ["std"] }
 reqwest = { version = "0.13.4", default-features = false, features = ["native-tls", "query", "stream"] }
 rust_decimal = { version = "1", default-features = false, features = ["std"] }

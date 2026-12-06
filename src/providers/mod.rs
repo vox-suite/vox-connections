@@ -1,7 +1,11 @@
 pub mod devrev;
+pub mod github;
 pub mod google;
 pub mod playstation;
 pub mod spotify;
+pub mod steam;
+pub mod strava;
+pub mod youtube;
 
 use std::time::Duration;
 
