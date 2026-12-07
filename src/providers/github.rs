@@ -18,14 +18,14 @@ const API: &str = "https://api.github.com";
 const PAGE_SIZE: usize = 100;
 
 pub fn module_spec() -> crate::ModuleSpec {
-    crate::ModuleSpec::connector(
+    let mut spec = crate::ModuleSpec::connector(
         manifest(),
         "GitHub",
         "Commits and pull requests",
         crate::Setup {
             addons: &["repositories"],
             help: Some(
-                "Use a fine-grained token with read-only Contents and Pull requests permissions.",
+                "Use a classic PAT with repo access for private repositories and authorize your organization’s SSO if required. Fine-grained read-only tokens also work.",
             ),
             ..crate::Setup::credential("pat", "GitHub personal access token")
         },
@@ -36,12 +36,23 @@ pub fn module_spec() -> crate::ModuleSpec {
                 timestamp: "occurred_at",
             },
         )),
-    )
+    );
+    spec.exports[0].fields.extend([
+        "repository",
+        "url",
+        "additions",
+        "deletions",
+        "comment_count",
+        "commit_sha",
+        "pr_number",
+        "pr_state",
+    ]);
+    spec
 }
 
 pub fn manifest() -> Manifest {
     use FieldType::*;
-    super::manifest(
+    let mut manifest = super::manifest(
         MODULE,
         ACTIVITY,
         [
@@ -52,13 +63,16 @@ pub fn manifest() -> Manifest {
             ("url", field(Url, true, None)),
             ("additions", field(Integer, true, None)),
             ("deletions", field(Integer, true, None)),
+            ("comment_count", field(Integer, false, None)),
             ("commit_sha", field(Text, false, None)),
             ("pr_number", field(Integer, false, None)),
             ("pr_state", field(Text, false, None)),
             ("merged_at", field(Instant, false, None)),
             ("source_updated_at", field(Instant, false, None)),
         ],
-    )
+    );
+    manifest.resources[0].version = 2;
+    manifest
 }
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -83,7 +97,8 @@ impl Client {
 
     pub async fn link(&self, pat: &str) -> Result<LinkedAccount> {
         let pat = pat.trim();
-        pat.strip_prefix("github_pat_")
+        pat.strip_prefix("ghp_")
+            .or_else(|| pat.strip_prefix("github_pat_"))
             .filter(|suffix| {
                 !suffix.is_empty()
                     && suffix.len() <= 512
@@ -290,7 +305,11 @@ async fn stored_repositories(storage: &dyn Storage) -> Result<HashMap<String, Kn
                 continue;
             };
             let known = known.entry(repo.to_owned()).or_default();
-            if let Some(sha) = data.get("commit_sha").and_then(Value::as_str) {
+            if let Some(sha) = data.get("commit_sha").and_then(Value::as_str)
+                && data
+                    .get("comment_count")
+                    .is_some_and(|count| !count.is_null())
+            {
                 known.commits.insert(sha.to_owned());
             }
             if let Some((number, updated)) = data
@@ -532,6 +551,7 @@ fn commit_row(repo: &Repository, commit: &Value, actor_id: u64) -> Option<(Strin
         "url": format!("https://github.com/{}/commit/{sha}", repo.full_name),
         "additions": count(&commit["stats"]["additions"])?,
         "deletions": count(&commit["stats"]["deletions"])?,
+        "comment_count": count(&item["comment_count"]),
         "commit_sha": sha
     });
     Some((
@@ -559,6 +579,7 @@ fn pull_row(repo: &Repository, pull: &Value, actor_id: u64) -> Option<(String, D
         "url": format!("https://github.com/{}/pull/{number}", repo.full_name),
         "additions": count(&pull["additions"])?,
         "deletions": count(&pull["deletions"])?,
+        "comment_count": count(&pull["comments"]),
         "pr_number": number,
         "pr_state": state,
         "merged_at": merged_at,
@@ -588,6 +609,7 @@ mod tests {
             "sha": sha,
             "author": {"id": 9},
             "commit": {
+                "comment_count": 3,
                 "message": "Add connector\n\nPrivate message body",
                 "author": {"date": "2026-12-01T08:30:00Z", "email": "private@example.com"}
             },
@@ -610,6 +632,7 @@ mod tests {
         let commit_row = schema.normalize(commit_row).unwrap();
         let pull_row = schema.normalize(pull_row).unwrap();
         assert_eq!(commit_row["title"], "Add connector");
+        assert_eq!(commit_row["comment_count"], "3");
         assert_eq!(commit_row["additions"], "11");
         assert_eq!(commit_row["deletions"], "3");
         assert_eq!(pull_row["pr_state"], "merged");

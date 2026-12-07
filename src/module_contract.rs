@@ -124,14 +124,19 @@ impl Export {
             let time = record
                 .get(fields.timestamp)
                 .filter(|value| value.is_string())?;
-            return Some(
-                [
-                    ("title".into(), title.clone()),
-                    ("occurred_at".into(), time.clone()),
-                ]
-                .into_iter()
-                .collect(),
-            );
+            let mut projected = Data::from_iter([
+                ("title".into(), title.clone()),
+                ("occurred_at".into(), time.clone()),
+            ]);
+            for field in self.fields.iter().copied() {
+                if field != fields.title
+                    && field != fields.timestamp
+                    && let Some(value) = record.get(field).filter(|value| !value.is_null())
+                {
+                    projected.insert(field.into(), value.clone());
+                }
+            }
+            return Some(projected);
         }
         Some(
             self.fields
@@ -260,8 +265,8 @@ impl ModuleSpec {
             {
                 return Err(invalid());
             }
-            if let Some(mapping) = export.activity {
-                if export.schema != ACTIVITY_SCHEMA
+            if let Some(mapping) = export.activity
+                && (export.schema != ACTIVITY_SCHEMA
                     || !export.fields.contains(&mapping.title)
                     || !export.fields.contains(&mapping.timestamp)
                     || resource.fields.get(mapping.title).map(|field| field.kind)
@@ -270,10 +275,9 @@ impl ModuleSpec {
                         .fields
                         .get(mapping.timestamp)
                         .map(|field| field.kind)
-                        != Some(FieldType::Instant)
-                {
-                    return Err(invalid());
-                }
+                        != Some(FieldType::Instant))
+            {
+                return Err(invalid());
             }
         }
         let mut inputs = BTreeSet::new();
