@@ -10,6 +10,22 @@ use crate::{Data, FieldType, Manifest, Resource, Storage};
 pub const MODULE: &str = "strava";
 pub const ACTIVITIES: &str = "activities";
 
+pub fn module_spec() -> crate::ModuleSpec {
+    crate::ModuleSpec::connector(
+        manifest(),
+        "Strava",
+        "Workouts",
+        crate::Setup::import(".csv,text/csv", "Strava activities CSV"),
+        Some((
+            ACTIVITIES,
+            crate::ActivityFields {
+                title: "title",
+                timestamp: "started_at",
+            },
+        )),
+    )
+}
+
 pub fn manifest() -> Manifest {
     use FieldType::*;
     super::manifest(

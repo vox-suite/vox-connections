@@ -17,6 +17,28 @@ pub type BranchHeads = BTreeMap<String, BTreeMap<String, String>>;
 const API: &str = "https://api.github.com";
 const PAGE_SIZE: usize = 100;
 
+pub fn module_spec() -> crate::ModuleSpec {
+    crate::ModuleSpec::connector(
+        manifest(),
+        "GitHub",
+        "Commits and pull requests",
+        crate::Setup {
+            addons: &["repositories"],
+            help: Some(
+                "Use a fine-grained token with read-only Contents and Pull requests permissions.",
+            ),
+            ..crate::Setup::credential("pat", "GitHub personal access token")
+        },
+        Some((
+            ACTIVITY,
+            crate::ActivityFields {
+                title: "title",
+                timestamp: "occurred_at",
+            },
+        )),
+    )
+}
+
 pub fn manifest() -> Manifest {
     use FieldType::*;
     super::manifest(

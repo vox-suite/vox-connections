@@ -18,6 +18,22 @@ pub const PLAYBACK: &str = "playback";
 const SCOPE: &str = "user-read-recently-played";
 const HISTORY_LIMIT: usize = 50;
 
+pub fn module_spec() -> crate::ModuleSpec {
+    crate::ModuleSpec::connector(
+        manifest(),
+        "Spotify",
+        "Listening history",
+        crate::Setup::OAUTH,
+        Some((
+            PLAYBACK,
+            crate::ActivityFields {
+                title: "title",
+                timestamp: "played_at",
+            },
+        )),
+    )
+}
+
 pub fn manifest() -> Manifest {
     use FieldType::*;
     let mut artists = field(List, true, None);

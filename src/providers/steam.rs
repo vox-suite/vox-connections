@@ -18,6 +18,22 @@ const OPENID_NS: &str = "http://specs.openid.net/auth/2.0";
 const IDENTIFIER_SELECT: &str = "http://specs.openid.net/auth/2.0/identifier_select";
 const PLAYER_API: &str = "https://api.steampowered.com/IPlayerService";
 
+pub fn module_spec() -> crate::ModuleSpec {
+    crate::ModuleSpec::connector(
+        manifest(),
+        "Steam",
+        "Games and playtime",
+        crate::Setup::OAUTH,
+        Some((
+            GAMES,
+            crate::ActivityFields {
+                title: "title",
+                timestamp: "last_played_at",
+            },
+        )),
+    )
+}
+
 pub fn manifest() -> Manifest {
     use FieldType::*;
     super::manifest(

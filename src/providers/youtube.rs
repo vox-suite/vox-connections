@@ -10,6 +10,25 @@ use crate::{Data, FieldType, Manifest, Storage};
 pub const MODULE: &str = "youtube";
 pub const WATCH_HISTORY: &str = "watch_history";
 
+pub fn module_spec() -> crate::ModuleSpec {
+    crate::ModuleSpec::connector(
+        manifest(),
+        "YouTube",
+        "Watch history",
+        crate::Setup::import(
+            ".json,application/json",
+            "Google Takeout watch-history.json",
+        ),
+        Some((
+            WATCH_HISTORY,
+            crate::ActivityFields {
+                title: "title",
+                timestamp: "watched_at",
+            },
+        )),
+    )
+}
+
 pub fn manifest() -> Manifest {
     use FieldType::*;
     super::manifest(

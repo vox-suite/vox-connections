@@ -16,6 +16,29 @@ const SCOPE: &str = "psn:mobile.v2.core psn:clientapp";
 const PAGE_SIZE: usize = 100;
 const MAX_PAGES: usize = 20;
 
+pub fn module_spec() -> crate::ModuleSpec {
+    crate::ModuleSpec::connector(
+        manifest(),
+        "PlayStation",
+        "Console activity",
+        crate::Setup {
+            help: Some(
+                "Sign in to PlayStation, open the token page, and copy the NPSSO credential.",
+            ),
+            help_url: Some("https://ca.account.sony.com/api/v1/ssocookie"),
+            help_url_label: Some("Open token page"),
+            ..crate::Setup::credential("npsso", "PlayStation NPSSO")
+        },
+        Some((
+            GAMES,
+            crate::ActivityFields {
+                title: "title",
+                timestamp: "last_played_at",
+            },
+        )),
+    )
+}
+
 pub fn manifest() -> Manifest {
     use FieldType::*;
     super::manifest(

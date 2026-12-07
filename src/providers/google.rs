@@ -46,6 +46,27 @@ impl Kind {
         }
     }
 
+    pub fn module_spec(self) -> crate::ModuleSpec {
+        let (label, description, activity) = match self {
+            Self::Calendar => (
+                "Google Calendar",
+                "Calendar events",
+                Some(crate::ActivityFields {
+                    title: "title",
+                    timestamp: "start_at",
+                }),
+            ),
+            Self::Gmail => ("Gmail", "Message metadata", None),
+        };
+        crate::ModuleSpec::connector(
+            self.manifest(),
+            label,
+            description,
+            crate::Setup::OAUTH,
+            activity.map(|fields| (self.resource(), fields)),
+        )
+    }
+
     pub fn manifest(self) -> Manifest {
         use FieldType::*;
         let module = self.module();

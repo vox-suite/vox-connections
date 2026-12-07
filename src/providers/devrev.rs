@@ -12,6 +12,22 @@ pub const MODULE: &str = "devrev";
 pub const WORK: &str = "assigned_work";
 const API: &str = "https://api.devrev.ai";
 
+pub fn module_spec() -> crate::ModuleSpec {
+    crate::ModuleSpec::connector(
+        manifest(),
+        "DevRev",
+        "Assigned work",
+        crate::Setup::credential("pat", "DevRev personal access token"),
+        Some((
+            WORK,
+            crate::ActivityFields {
+                title: "title",
+                timestamp: "modified_at",
+            },
+        )),
+    )
+}
+
 pub fn manifest() -> Manifest {
     use FieldType::*;
     super::manifest(
@@ -21,7 +37,7 @@ pub fn manifest() -> Manifest {
             ("work_id", field(Text, true, None)),
             ("title", field(Text, true, Some("display_id"))),
             ("kind", field(Text, true, None)),
-            ("created_at", field(Instant, true, None)),
+            ("work_created_at", field(Instant, true, None)),
             ("modified_at", field(Instant, true, None)),
         ],
     )
@@ -138,7 +154,7 @@ fn work_row(account: &str, work: &Value) -> Option<(String, Data)> {
             "work_id": id,
             "title": display_id,
             "kind": work["type"].as_str().unwrap_or("work"),
-            "created_at": date("created_date")?,
+            "work_created_at": date("created_date")?,
             "modified_at": date("modified_date")?,
         })
         .as_object()?
