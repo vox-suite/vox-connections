@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
 
 use serde::Serialize;
 
-use crate::{FieldType, Manifest, Resource, Result, StorageError};
+use crate::{Data, FieldType, Manifest, Resource, Result, StorageError};
 
 pub const ACTIVITY_SCHEMA: &str = "timeline.activity.v1";
 
@@ -114,6 +114,32 @@ pub struct Export {
 pub struct ActivityFields {
     pub title: &'static str,
     pub timestamp: &'static str,
+}
+
+impl Export {
+    /// Convert stored data to the export schema before handing it across a module boundary.
+    pub fn project(&self, record: &Data) -> Option<Data> {
+        if let Some(fields) = self.activity {
+            let title = record.get(fields.title).filter(|value| value.is_string())?;
+            let time = record
+                .get(fields.timestamp)
+                .filter(|value| value.is_string())?;
+            return Some(
+                [
+                    ("title".into(), title.clone()),
+                    ("occurred_at".into(), time.clone()),
+                ]
+                .into_iter()
+                .collect(),
+            );
+        }
+        Some(
+            self.fields
+                .iter()
+                .filter_map(|field| Some(((*field).into(), record.get(*field)?.clone())))
+                .collect(),
+        )
+    }
 }
 
 #[derive(Clone, Copy, Debug, Serialize)]
@@ -310,5 +336,22 @@ mod tests {
         let mut malformed = spotify::module_spec();
         malformed.exports[0].fields.push("oauth_token");
         assert!(malformed.validate().is_err());
+    }
+
+    #[test]
+    fn exports_normalize_schema_without_transferring_private_record_fields() {
+        let spec = spotify::module_spec();
+        let export = &spec.exports[0];
+        let record = serde_json::from_value(serde_json::json!({
+            "title": "Example track", "played_at": "2026-12-07T00:00:00Z", "artist": "Private metadata"
+        })).unwrap();
+        assert_eq!(
+            export.project(&record).unwrap(),
+            serde_json::from_value::<crate::Data>(serde_json::json!({
+                "title": "Example track", "occurred_at": "2026-12-07T00:00:00Z"
+            }))
+            .unwrap()
+        );
+        assert!(export.project(&crate::Data::new()).is_none());
     }
 }
