@@ -1,7 +1,7 @@
 use chrono::{DateTime, Months, SecondsFormat, Utc};
 use reqwest::Client as HttpClient;
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use super::{
     Account, LinkedAccount, ProviderError, Result, SyncReport, Tokens, field, get_json,
@@ -101,6 +101,7 @@ impl Client {
             .checked_sub_months(Months::new(12))
             .ok_or(ProviderError::Response)?;
         let resource = manifest().resources.remove(0);
+        let mut stored = stored_issues(storage).await?;
         let mut report = SyncReport::default();
         let mut cursor = None::<String>;
         let mut seen = HashSet::new();
@@ -124,12 +125,13 @@ impl Client {
                 .as_array()
                 .filter(|works| works.len() <= 50)
                 .ok_or(ProviderError::Response)?;
-            let rows: Vec<_> = works
+            let mut rows: Vec<_> = works
                 .iter()
                 .filter_map(|work| work_row(account, cutoff, work))
                 .collect();
             report.fetched += works.len();
             report.skipped += works.len() - rows.len();
+            rows.retain(|(id, data)| stored.remove(id).as_ref() != Some(data));
             report = store_snapshot(storage, &resource, fence, rows, report).await?;
             let Some(next) = page["next_cursor"]
                 .as_str()
@@ -141,6 +143,23 @@ impl Client {
                 return Err(ProviderError::Response);
             }
             cursor = Some(next.to_owned());
+        }
+    }
+}
+
+async fn stored_issues(storage: &dyn Storage) -> Result<HashMap<String, Data>> {
+    let mut known = HashMap::new();
+    let mut cursor = None;
+    loop {
+        let page = storage.list(WORK, cursor.as_deref(), 100).await?;
+        for record in page.records {
+            if let Some(id) = record.data["work_id"].as_str() {
+                known.insert(id.to_owned(), record.data);
+            }
+        }
+        cursor = page.next_cursor;
+        if cursor.is_none() {
+            return Ok(known);
         }
     }
 }
@@ -171,8 +190,8 @@ fn work_row(account: &str, cutoff: DateTime<Utc>, work: &Value) -> Option<(Strin
     let date = |field: &str| {
         let time = DateTime::parse_from_rfc3339(work[field].as_str()?).ok()?;
         Some(
-            time.with_timezone(&Utc)
-                .to_rfc3339_opts(SecondsFormat::Micros, true),
+            DateTime::<Utc>::from_timestamp_micros(time.timestamp_micros())?
+                .to_rfc3339_opts(SecondsFormat::AutoSi, true),
         )
     };
     Some((
@@ -209,7 +228,7 @@ mod tests {
         let exported = module_spec().exports[0].project(&row).unwrap();
         assert_eq!(exported["title"], "Review connector history");
         assert_eq!(exported["description"], "Description");
-        assert_eq!(exported["occurred_at"], "2026-01-02T00:00:00.000000Z");
+        assert_eq!(exported["occurred_at"], "2026-01-02T00:00:00Z");
         issue["owned_by"] = json!([{"id":"someone-else"}]);
         assert!(work_row(user, cutoff, &issue).is_none());
     }
