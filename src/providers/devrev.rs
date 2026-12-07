@@ -107,7 +107,7 @@ impl Client {
         loop {
             let mut filters = json!({
                 "type": ["issue"], "created_by": [account], "owned_by": [account],
-                "created_date": {"after": cutoff}, "limit": 50,
+                "limit": 50,
             });
             if let Some(cursor) = &cursor {
                 filters["cursor"] = json!(cursor);
