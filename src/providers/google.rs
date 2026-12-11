@@ -8,15 +8,20 @@ use url::Url;
 use uuid::Uuid;
 
 use super::{
-    Account, LinkedAccount, ProviderError, Result, SyncReport, Tokens, field, form, get_json,
-    http_client, provider_id, store_snapshot, token_json,
+    Account, LinkedAccount, ProviderError, Result, SyncCheckpoints, SyncReport, Tokens, field,
+    form, get_json, http_client, provider_id, token_json,
 };
 use crate::{Data, FieldType, Manifest, Storage};
 
 const GMAIL_API: &str = "https://gmail.googleapis.com/gmail/v1/users/me";
 const CALENDAR_API: &str = "https://www.googleapis.com/calendar/v3/calendars/primary/events";
 const TOKEN_URL: &str = "https://oauth2.googleapis.com/token";
-const GMAIL_LIMIT: usize = 25;
+mod calendar;
+mod gmail;
+use super::pagination::PageSync;
+
+mod functions;
+pub use functions::*;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -25,14 +30,14 @@ pub enum Kind {
 }
 
 impl Kind {
-    pub fn module(self) -> &'static str {
+    pub const fn module(self) -> &'static str {
         match self {
             Self::Gmail => "gmail",
             Self::Calendar => "google_calendar",
         }
     }
 
-    pub fn resource(self) -> &'static str {
+    pub const fn resource(self) -> &'static str {
         match self {
             Self::Gmail => "messages",
             Self::Calendar => "events",
@@ -58,13 +63,18 @@ impl Kind {
             ),
             Self::Gmail => ("Gmail", "Message metadata", None),
         };
-        crate::ModuleSpec::connector(
+        let mut spec = crate::ModuleSpec::connector(
             self.manifest(),
             label,
             description,
             crate::Setup::OAUTH,
             activity.map(|fields| (self.resource(), fields)),
-        )
+        );
+        spec.functions = match self {
+            Self::Calendar => functions::CALENDAR_FUNCTIONS,
+            Self::Gmail => functions::GMAIL_FUNCTIONS,
+        };
+        spec
     }
 
     pub fn manifest(self) -> Manifest {
@@ -117,6 +127,9 @@ pub struct Client {
     http: reqwest::Client,
     client_id: String,
     secret: String,
+    profile_url: String,
+    gmail_url: String,
+    calendar_url: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -144,6 +157,9 @@ impl Client {
             http: http_client()?,
             client_id: client_id.to_owned(),
             secret: secret.to_owned(),
+            profile_url: "https://openidconnect.googleapis.com/v1/userinfo".into(),
+            gmail_url: GMAIL_API.into(),
+            calendar_url: CALENDAR_API.into(),
         })
     }
 
@@ -254,12 +270,7 @@ impl Client {
     }
 
     async fn account(&self, access: &str) -> Result<Account> {
-        let value: Value = get_json(
-            self.http
-                .get("https://openidconnect.googleapis.com/v1/userinfo")
-                .bearer_auth(access),
-        )
-        .await?;
+        let value: Value = get_json(self.http.get(&self.profile_url).bearer_auth(access)).await?;
         let id = value["sub"]
             .as_str()
             .filter(|id| provider_id(id))
@@ -276,95 +287,18 @@ impl Client {
         storage: &dyn Storage,
         account: &str,
         access: &str,
+        checkpoints: &dyn SyncCheckpoints,
     ) -> Result<SyncReport> {
-        let fence = storage.begin_sync().await?;
         if self.account(access).await?.id != account {
             return Err(ProviderError::AccountMismatch);
         }
-        let (fetched, rows) = match kind {
-            Kind::Gmail => self.gmail(access).await?,
-            Kind::Calendar => self.calendar(access).await?,
+        let resource = &kind.manifest().resources[0];
+        let mut run = PageSync::begin(storage, resource, checkpoints).await?;
+        match kind {
+            Kind::Gmail => self.sync_gmail(access, &mut run).await?,
+            Kind::Calendar => self.sync_calendar(access, &mut run).await?,
         };
-        let report = SyncReport {
-            fetched,
-            skipped: fetched - rows.len(),
-            changed: 0,
-        };
-        store_snapshot(storage, &kind.manifest().resources[0], fence, rows, report).await
-    }
-
-    async fn gmail(&self, access: &str) -> Result<(usize, Vec<(String, Data)>)> {
-        let list: Value = get_json(
-            self.http
-                .get(format!("{GMAIL_API}/messages"))
-                .query(&[("maxResults", GMAIL_LIMIT)])
-                .bearer_auth(access),
-        )
-        .await?;
-        let items = list["messages"].as_array().map_or(&[][..], Vec::as_slice);
-        if items.len() > GMAIL_LIMIT {
-            return Err(ProviderError::Response);
-        }
-        let mut rows = Vec::with_capacity(items.len());
-        for item in items {
-            let Some(id) = item["id"].as_str().filter(|id| provider_id(id)) else {
-                continue;
-            };
-            let response = self
-                .http
-                .get(format!("{GMAIL_API}/messages/{id}"))
-                .query(&[
-                    ("format", "metadata"),
-                    ("metadataHeaders", "Subject"),
-                    ("metadataHeaders", "From"),
-                ])
-                .bearer_auth(access)
-                .send()
-                .await
-                .map_err(|_| ProviderError::Request)?;
-            // A message can be deleted between listing it and reading its headers.
-            if response.status() == reqwest::StatusCode::NOT_FOUND {
-                continue;
-            }
-            let message: Value = super::decode_json(super::checked(response)?).await?;
-            if let Some(row) = gmail_row(id, &message) {
-                rows.push(row);
-            }
-        }
-        Ok((items.len(), rows))
-    }
-
-    async fn calendar(&self, access: &str) -> Result<(usize, Vec<(String, Data)>)> {
-        let now = Utc::now();
-        let after = (now - TimeDelta::days(30)).to_rfc3339();
-        let before = (now + TimeDelta::days(90)).to_rfc3339();
-        let mut rows = Vec::new();
-        let mut fetched = 0;
-        let mut next = None::<String>;
-        for _ in 0..8 {
-            let mut request = self.http.get(CALENDAR_API).bearer_auth(access).query(&[
-                ("singleEvents", "true"),
-                ("showDeleted", "true"),
-                ("maxResults", "250"),
-                ("timeMin", after.as_str()),
-                ("timeMax", before.as_str()),
-            ]);
-            if let Some(token) = &next {
-                request = request.query(&[("pageToken", token)]);
-            }
-            let page: Value = get_json(request).await?;
-            let items = page["items"].as_array().ok_or(ProviderError::Response)?;
-            let zone = page["timeZone"]
-                .as_str()
-                .and_then(|tz| tz.parse::<Tz>().ok());
-            fetched += items.len();
-            rows.extend(items.iter().filter_map(|event| calendar_row(event, zone)));
-            next = page["nextPageToken"].as_str().map(str::to_owned);
-            if next.is_none() {
-                return Ok((fetched, rows));
-            }
-        }
-        Err(ProviderError::Response)
+        Ok(run.report)
     }
 }
 
@@ -443,3 +377,7 @@ fn calendar_row(event: &Value, zone: Option<Tz>) -> Option<(String, Data)> {
         "end_date": date(end), "all_day": all_day, "status": status, "location": event["location"].as_str(),
     }).as_object()?.clone()))
 }
+
+#[cfg(test)]
+#[path = "google/sync_test.rs"]
+mod sync_test;

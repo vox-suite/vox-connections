@@ -13,6 +13,9 @@ pub const MODULE: &str = "devrev";
 pub const WORK: &str = "assigned_work";
 const API: &str = "https://api.devrev.ai";
 
+mod functions;
+pub use functions::*;
+
 pub fn module_spec() -> crate::ModuleSpec {
     let mut spec = crate::ModuleSpec::connector(
         manifest(),
@@ -28,6 +31,7 @@ pub fn module_spec() -> crate::ModuleSpec {
         )),
     );
     spec.exports[0].fields.extend(["display_id", "description"]);
+    spec.functions = functions::FUNCTIONS;
     spec
 }
 

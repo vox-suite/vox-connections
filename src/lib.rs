@@ -1,3 +1,5 @@
+mod connector_functions;
+pub use connector_functions::*;
 mod field_values;
 mod module_contract;
 pub use module_contract::*;

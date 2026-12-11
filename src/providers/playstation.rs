@@ -4,8 +4,8 @@ use serde_json::{Value, json};
 use url::Url;
 
 use super::{
-    Account, LinkedAccount, ProviderError, Result, SyncReport, Tokens, checked, field, form,
-    get_json, http_client, provider_id, store_snapshot, token_json,
+    Account, LinkedAccount, ProviderError, Result, SyncCheckpoints, SyncReport, Tokens, checked,
+    field, form, get_json, http_client, provider_id, token_json,
 };
 use crate::{Data, FieldType, Manifest, Resource, Storage};
 
@@ -14,10 +14,13 @@ pub const GAMES: &str = "games";
 
 const SCOPE: &str = "psn:mobile.v2.core psn:clientapp";
 const PAGE_SIZE: usize = 100;
-const MAX_PAGES: usize = 20;
+mod titles;
+
+mod functions;
+pub use functions::*;
 
 pub fn module_spec() -> crate::ModuleSpec {
-    crate::ModuleSpec::connector(
+    let mut spec = crate::ModuleSpec::connector(
         manifest(),
         "PlayStation",
         "Console activity",
@@ -36,7 +39,9 @@ pub fn module_spec() -> crate::ModuleSpec {
                 timestamp: "last_played_at",
             },
         )),
-    )
+    );
+    spec.functions = functions::FUNCTIONS;
+    spec
 }
 
 pub fn manifest() -> Manifest {
@@ -245,49 +250,11 @@ impl Client {
         storage: &dyn Storage,
         account_id: &str,
         token: &str,
+        checkpoints: &dyn SyncCheckpoints,
     ) -> Result<SyncReport> {
-        let fence = storage.begin_sync().await?;
         self.account(account_id, token).await?;
-        let manifest = manifest();
-        let resource = &manifest.resources[0];
-        let mut offset = 0;
-        let mut rows = Vec::new();
-        let mut report = SyncReport::default();
-        for _ in 0..MAX_PAGES {
-            let body: Value = get_json(
-                self.http
-                    .get(format!("{}/api/gamelist/v2/users/me/titles", self.api_url))
-                    .query(&[
-                        ("limit", PAGE_SIZE.to_string().as_str()),
-                        ("offset", offset.to_string().as_str()),
-                        ("categories", "ps5_native_game,ps4_game"),
-                    ])
-                    .bearer_auth(token),
-            )
-            .await?;
-            let titles = body["titles"]
-                .as_array()
-                .or_else(|| body.as_array())
-                .filter(|titles| titles.len() <= PAGE_SIZE)
-                .ok_or(ProviderError::Response)?;
-            report.fetched += titles.len();
-            for title in titles {
-                match game(resource, account_id, title)? {
-                    Some(row) => rows.push(row),
-                    None => report.skipped += 1,
-                }
-            }
-            match &body["nextOffset"] {
-                Value::Null => return store_snapshot(storage, resource, fence, rows, report).await,
-                next => {
-                    offset = next
-                        .as_u64()
-                        .filter(|next| *next > offset)
-                        .ok_or(ProviderError::Response)?
-                }
-            }
-        }
-        Err(ProviderError::Response)
+        self.sync_titles(storage, account_id, token, checkpoints)
+            .await
     }
 }
 
@@ -372,3 +339,7 @@ fn duration_seconds(value: &Value) -> Option<i64> {
     }
     duration.is_empty().then_some(seconds)
 }
+
+#[cfg(test)]
+#[path = "playstation/sync_test.rs"]
+mod sync_test;

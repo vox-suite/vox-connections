@@ -10,8 +10,11 @@ use crate::{Data, FieldType, Manifest, Storage};
 pub const MODULE: &str = "youtube";
 pub const WATCH_HISTORY: &str = "watch_history";
 
+mod functions;
+pub use functions::*;
+
 pub fn module_spec() -> crate::ModuleSpec {
-    crate::ModuleSpec::connector(
+    let mut spec = crate::ModuleSpec::connector(
         manifest(),
         "YouTube",
         "Watch history",
@@ -26,7 +29,9 @@ pub fn module_spec() -> crate::ModuleSpec {
                 timestamp: "watched_at",
             },
         )),
-    )
+    );
+    spec.functions = functions::FUNCTIONS;
+    spec
 }
 
 pub fn manifest() -> Manifest {

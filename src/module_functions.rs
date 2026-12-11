@@ -3,7 +3,7 @@ use std::collections::BTreeSet;
 
 use serde::Serialize;
 
-use crate::{ModuleSpec, Result, StorageError};
+use crate::{ActivityFunction, ModuleSpec, Result, StorageError};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -54,19 +54,47 @@ pub struct RegisteredFunction {
     module: &'static str,
     #[serde(skip)]
     handler: &'static (dyn Any + Send + Sync),
+    #[serde(skip)]
+    pub(crate) activity: Option<&'static ActivityFunction>,
 }
 
 impl RegisteredFunction {
     pub const fn new<F: ModuleFunction>(handler: &'static F) -> Self {
+        Self::named(F::MODULE, F::FUNCTION, handler)
+    }
+
+    pub(crate) const fn named<F: Any + Send + Sync>(
+        module: &'static str,
+        descriptor: ConnectorFunction,
+        handler: &'static F,
+    ) -> Self {
         Self {
-            descriptor: F::FUNCTION,
-            module: F::MODULE,
+            descriptor,
+            module,
             handler,
+            activity: None,
         }
+    }
+
+    pub(crate) const fn with_activity(mut self, activity: &'static ActivityFunction) -> Self {
+        self.activity = Some(activity);
+        self
+    }
+
+    pub(crate) fn belongs_to(&self, module: &str) -> bool {
+        self.module == module
     }
 }
 
 impl ModuleSpec {
+    pub fn named_function<F: Any + Send + Sync>(&self, id: &str) -> Result<&'static F> {
+        self.functions
+            .iter()
+            .find(|entry| entry.belongs_to(&self.id) && entry.descriptor.id == id)
+            .and_then(|entry| entry.handler.downcast_ref::<F>())
+            .ok_or(StorageError::NotFound)
+    }
+
     pub fn function<F: ModuleFunction>(&self) -> Result<&'static F> {
         self.functions
             .iter()
@@ -97,11 +125,17 @@ impl ModuleSpec {
                 .into_iter()
                 .flatten()
             {
-                if !self.exports.iter().any(|export| {
-                    export.id == id && Some(export.resource.as_str()) == function.resource
-                }) {
-                    return Err(invalid());
-                }
+                let export = self
+                    .exports
+                    .iter()
+                    .find(|export| {
+                        export.id == id && Some(export.resource.as_str()) == function.resource
+                    })
+                    .ok_or_else(invalid)?;
+                registration
+                    .activity
+                    .ok_or_else(invalid)?
+                    .validate(export)?;
             }
         }
         Ok(())

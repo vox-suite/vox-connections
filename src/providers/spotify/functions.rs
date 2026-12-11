@@ -5,15 +5,15 @@ use uuid::Uuid;
 use super::{Client, HistoryCheckpoints, MODULE, PLAYBACK};
 use crate::providers::{ProviderError, SyncReport};
 use crate::{
-    ACTIVITY_SCHEMA, ConnectorFunction, Export, FunctionOperation, InstantRangeReader, ModelAccess,
-    ModuleFunction, Page, ProjectedRecord, Record, RegisteredFunction, Result, Storage,
-    StorageError,
+    ActivityChange, ActivityFunction, ActivityPolicy, ConnectorFunction, Export, FunctionOperation,
+    InstantRangeReader, ModelAccess, ModuleFunction, Page, ProjectedRecord, Record,
+    RegisteredFunction, Result, Storage, StorageError,
 };
 
 pub(super) static FUNCTIONS: &[RegisteredFunction] = &[
     RegisteredFunction::new(&GetSongsPlayed),
     RegisteredFunction::new(&SyncSongsPlayed),
-    RegisteredFunction::new(&EmitSongsPlayedEvent),
+    RegisteredFunction::new(&EmitSongsPlayedEvent).with_activity(&PLAYBACK_ACTIVITY),
 ];
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -102,6 +102,9 @@ impl ModuleFunction for SyncSongsPlayed {
     const FUNCTION: ConnectorFunction = Self::FUNCTION;
 }
 
+static PLAYBACK_ACTIVITY: ActivityFunction =
+    ActivityFunction::new(PLAYBACK, ActivityPolicy::Required);
+
 pub struct EmitSongsPlayedEvent;
 
 impl EmitSongsPlayedEvent {
@@ -129,29 +132,17 @@ impl EmitSongsPlayedEvent {
     where
         F: std::future::Future<Output = Result<(Option<Record>, G)>>,
     {
-        if export.resource != PLAYBACK
-            || export.schema != ACTIVITY_SCHEMA
-            || export.activity.is_none()
-            || Some(export.id) != Self::FUNCTION.event_export
-        {
-            return Err(StorageError::Invalid(
-                "invalid Spotify activity export".into(),
-            ));
-        }
-        let (record, guard) = read().await?;
-        let Some(record) = record else {
-            return Ok((None, guard));
+        let (change, guard) = PLAYBACK_ACTIVITY.invoke(export, read).await?;
+        let activity = match change {
+            Some(ActivityChange::Upsert(record)) => Some(record),
+            None => None,
+            Some(ActivityChange::Withdraw(_)) => {
+                return Err(StorageError::Invalid(
+                    "unexpected playback withdrawal".into(),
+                ));
+            }
         };
-        let data = export
-            .project(&record.data)
-            .ok_or_else(|| StorageError::Invalid("invalid committed Spotify play".into()))?;
-        Ok((
-            Some(ProjectedRecord {
-                receipt: record.receipt,
-                data,
-            }),
-            guard,
-        ))
+        Ok((activity, guard))
     }
 }
 

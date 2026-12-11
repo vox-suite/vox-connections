@@ -17,6 +17,9 @@ pub type BranchHeads = BTreeMap<String, BTreeMap<String, String>>;
 const API: &str = "https://api.github.com";
 const PAGE_SIZE: usize = 100;
 
+mod functions;
+pub use functions::*;
+
 pub fn module_spec() -> crate::ModuleSpec {
     let mut spec = crate::ModuleSpec::connector(
         manifest(),
@@ -47,6 +50,7 @@ pub fn module_spec() -> crate::ModuleSpec {
         "pr_number",
         "pr_state",
     ]);
+    spec.functions = functions::FUNCTIONS;
     spec
 }
 
