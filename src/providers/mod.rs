@@ -31,6 +31,8 @@ pub enum ProviderError {
     RateLimited(u64),
     #[error("provider request failed")]
     Request,
+    #[error("Spotify history no longer reaches the previous sync boundary")]
+    HistoryGap,
     #[error("unexpected provider response")]
     Response,
     #[error(transparent)]

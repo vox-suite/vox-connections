@@ -392,6 +392,19 @@ pub struct Upserted {
     pub changed: bool,
 }
 
+/// Read records in a half-open time range from the account selected by the host.
+#[async_trait::async_trait]
+pub trait InstantRangeReader: Send + Sync {
+    async fn list_by_instant(
+        &self,
+        resource: &str,
+        field: &str,
+        range: std::ops::Range<DateTime<Utc>>,
+        cursor: Option<&str>,
+        limit: u32,
+    ) -> Result<Page>;
+}
+
 #[async_trait::async_trait]
 pub trait Storage: Send + Sync {
     async fn create(&self, resource: &str, input: Create) -> Result<Receipt>;

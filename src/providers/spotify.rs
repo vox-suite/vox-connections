@@ -1,25 +1,31 @@
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use chrono::{DateTime, TimeDelta, Timelike, Utc};
+use chrono::{DateTime, TimeDelta, Utc};
 use serde::{Deserialize, Serialize};
-use serde_json::{Value, json};
+use serde_json::Value;
 use sha2::{Digest, Sha256};
 use url::{Host, Url};
 use uuid::Uuid;
 
 use super::{
-    Account, LinkedAccount, ProviderError, Result, SyncReport, Tokens, field, form, get_json,
-    http_client, provider_id, store_snapshot, token_json,
+    Account, LinkedAccount, ProviderError, Result, Tokens, field, form, get_json, http_client,
+    provider_id, token_json,
 };
-use crate::{Data, FieldType, Manifest, Resource, Storage};
+use crate::{FieldType, Manifest};
+
+mod history;
+mod playback;
+pub use history::{HistoryCheckpoint, HistoryCheckpoints};
+
+mod functions;
+pub use functions::*;
 
 pub const MODULE: &str = "spotify";
 pub const PLAYBACK: &str = "playback";
 
 const SCOPE: &str = "user-read-recently-played";
-const HISTORY_LIMIT: usize = 50;
 
 pub fn module_spec() -> crate::ModuleSpec {
-    crate::ModuleSpec::connector(
+    let mut spec = crate::ModuleSpec::connector(
         manifest(),
         "Spotify",
         "Listening history",
@@ -31,7 +37,9 @@ pub fn module_spec() -> crate::ModuleSpec {
                 timestamp: "played_at",
             },
         )),
-    )
+    );
+    spec.functions = functions::FUNCTIONS;
+    spec
 }
 
 pub fn manifest() -> Manifest {
@@ -235,78 +243,4 @@ impl Client {
             display_name: profile["display_name"].as_str().map(str::to_owned),
         })
     }
-
-    /// Store the newest playback window for the account originally linked to this instance.
-    pub async fn sync(
-        &self,
-        storage: &dyn Storage,
-        account_id: &str,
-        token: &str,
-    ) -> Result<SyncReport> {
-        let fence = storage.begin_sync().await?;
-        if self.account(token).await?.id != account_id {
-            return Err(ProviderError::AccountMismatch);
-        }
-        let body: Value = get_json(
-            self.http
-                .get(format!("{}/me/player/recently-played", self.api_url))
-                .query(&[("limit", HISTORY_LIMIT)])
-                .bearer_auth(token),
-        )
-        .await?;
-        let items = body["items"]
-            .as_array()
-            .filter(|items| items.len() <= HISTORY_LIMIT)
-            .ok_or(ProviderError::Response)?;
-        let manifest = manifest();
-        let resource = &manifest.resources[0];
-        let rows: Vec<_> = items
-            .iter()
-            .filter_map(|item| playback(resource, account_id, item))
-            .collect();
-        let report = SyncReport {
-            fetched: items.len(),
-            changed: 0,
-            skipped: items.len() - rows.len(),
-        };
-        store_snapshot(storage, resource, fence, rows, report).await
-    }
-}
-
-fn playback(resource: &Resource, account_id: &str, item: &Value) -> Option<(String, Data)> {
-    let track = item.get("track")?;
-    let id = track
-        .pointer("/linked_from/id")
-        .and_then(Value::as_str)
-        .or_else(|| track["id"].as_str())
-        .filter(|id| provider_id(id))?;
-    let played = DateTime::parse_from_rfc3339(item["played_at"].as_str()?)
-        .ok()?
-        .with_timezone(&Utc);
-    let played = played
-        .with_nanosecond(played.timestamp_subsec_micros() * 1_000)?
-        .to_rfc3339_opts(chrono::SecondsFormat::AutoSi, true);
-    let artists: Vec<_> = track["artists"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|artist| artist["name"].as_str())
-        .take(1024)
-        .collect();
-    let data = json!({
-        "track_id": id,
-        "title": track["name"].as_str().filter(|name| !name.is_empty()).unwrap_or("Music"),
-        "played_at": played,
-        "artists": artists,
-        "album": track["album"]["name"].as_str(),
-        "track_duration_ms": track["duration_ms"].as_i64().filter(|ms| *ms >= 0).map(|ms| ms.to_string()),
-        "spotify_url": format!("https://open.spotify.com/track/{id}"),
-    });
-    let key = format!("{account_id}:{id}:{played}");
-    Some((
-        key,
-        resource
-            .normalize(serde_json::from_value(data).ok()?)
-            .ok()?,
-    ))
 }

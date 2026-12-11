@@ -2,7 +2,9 @@ use std::collections::BTreeSet;
 
 use serde::Serialize;
 
-use crate::{Data, FieldType, Manifest, Resource, Result, StorageError};
+use crate::{
+    Data, FieldType, Manifest, Receipt, RegisteredFunction, Resource, Result, StorageError,
+};
 
 pub const ACTIVITY_SCHEMA: &str = "timeline.activity.v1";
 
@@ -24,6 +26,7 @@ pub struct ModuleSpec {
     pub setup: Option<Setup>,
     pub resources: Vec<Resource>,
     pub storage: Vec<StorageAccess>,
+    pub functions: &'static [RegisteredFunction],
     pub exports: Vec<Export>,
     pub inputs: Vec<Input>,
     pub slots: Vec<Slot>,
@@ -110,6 +113,13 @@ pub struct Export {
     pub activity: Option<ActivityFields>,
 }
 
+/// The source receipt identifies which committed record produced this export.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ProjectedRecord {
+    pub receipt: Receipt,
+    pub data: Data,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct ActivityFields {
     pub title: &'static str,
@@ -176,6 +186,7 @@ impl ModuleSpec {
             setup: None,
             resources: manifest.resources,
             storage: Vec::new(),
+            functions: &[],
             exports: Vec::new(),
             inputs: Vec::new(),
             slots: Vec::new(),
@@ -280,6 +291,7 @@ impl ModuleSpec {
                 return Err(invalid());
             }
         }
+        self.validate_functions()?;
         let mut inputs = BTreeSet::new();
         if self.inputs.iter().any(|input| {
             input.id.is_empty()
