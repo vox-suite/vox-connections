@@ -8,7 +8,6 @@ use crate::{
 pub struct RepositorySelection<'a> {
     pub repositories: &'a [String],
     pub since: Option<DateTime<Utc>>,
-    pub branch_heads: &'a BranchHeads,
 }
 
 pub(super) static FUNCTIONS: &[RegisteredFunction] = &[
@@ -47,7 +46,7 @@ impl ModuleFunction for SyncRepositories {
     const FUNCTION: ConnectorFunction = ConnectorFunction::standard(
         (
             "sync_selected_repositories",
-            "Sync selected repos",
+            "Sync your closed PRs",
             "git-branch",
         ),
         FunctionOperation::Sync,
