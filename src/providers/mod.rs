@@ -1,5 +1,5 @@
 mod pagination;
-pub use pagination::SyncCheckpoints;
+pub use pagination::{SyncActivity, SyncCheckpoints, SyncStage};
 pub mod devrev;
 pub mod github;
 pub mod google;

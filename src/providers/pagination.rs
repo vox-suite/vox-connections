@@ -1,9 +1,31 @@
 use reqwest::{RequestBuilder, StatusCode};
-use serde::{Serialize, de::DeserializeOwned};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 
 use super::{ProviderError, Result, SyncReport, checked, decode_json, store_snapshot};
 use crate::{Data, Resource, Storage};
+
+/// An optional activity snapshot for an account checkpoint's reserved `_activity` field.
+/// Use an identifier already scoped to the linked account as the unit, never provider payloads.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct SyncActivity {
+    pub stage: SyncStage,
+    pub unit: String,
+    pub page: usize,
+    pub completed: usize,
+    pub total: usize,
+    pub counts: SyncReport,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SyncStage {
+    Scanning,
+    Resuming,
+    PageSaved,
+    UnitCompleted,
+    Paused,
+}
 
 /// A private, account-scoped cursor. The host must atomically compare the expected state.
 #[async_trait::async_trait]

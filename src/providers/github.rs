@@ -1,4 +1,7 @@
-use std::collections::{BTreeSet, HashMap};
+use std::{
+    collections::BTreeSet,
+    time::{Duration, Instant},
+};
 
 use chrono::{DateTime, Utc};
 use reqwest::{Client as HttpClient, StatusCode};
@@ -6,8 +9,8 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 
 use super::{
-    Account, LinkedAccount, ProviderError, Result, SyncReport, Tokens, checked, decode_json, field,
-    http_client, provider_id, store_snapshot,
+    Account, LinkedAccount, ProviderError, Result, SyncActivity, SyncReport, SyncStage, Tokens,
+    checked, decode_json, field, http_client, provider_id, store_snapshot,
 };
 use crate::{Data, FieldType, Manifest, Resource, Storage};
 
@@ -15,6 +18,7 @@ pub const MODULE: &str = "github";
 pub const ACTIVITY: &str = "activity";
 const API: &str = "https://api.github.com";
 const PAGE_SIZE: usize = 100;
+const SYNC_SLICE: Duration = Duration::from_secs(390);
 
 mod functions;
 pub use functions::*;
@@ -152,12 +156,14 @@ impl Client {
         selection: RepositorySelection<'_>,
         checkpoints: &dyn super::SyncCheckpoints,
     ) -> Result<RepositorySync> {
+        let slice_started = Instant::now();
         let RepositorySelection {
             repositories: repos,
             since,
         } = selection;
         let mut expected = checkpoints.load().await?;
         let mut progress = RepositorySync::resume(expected.as_ref())?;
+        progress.yielded = false;
         let actor = self.actor(token).await?;
         if actor.id.to_string() != account_id {
             return Err(ProviderError::AccountMismatch);
@@ -185,29 +191,53 @@ impl Client {
             storage,
             resource,
             fence: storage.begin_sync().await?,
-            report: std::mem::take(&mut progress.report),
+            report: progress.report.clone(),
         };
-        // Reuse details already written by an interrupted backfill.
-        let mut stored = if since.is_none()
-            && repos
-                .iter()
-                .any(|repo| !progress.completed.contains(&repo.id))
-        {
-            stored_repositories(storage).await?
-        } else {
-            HashMap::new()
-        };
+        let total = repos.len();
         for repo in repos {
             if progress.completed.contains(&repo.id) {
                 continue;
             }
-            let known = stored.remove(&repo.full_name).unwrap_or_default();
-            run.sync_pulls(repo, &known).await?;
-            progress.completed.insert(repo.id);
-            progress.report = run.report.clone();
-            let next = serde_json::to_value(&progress).map_err(|_| ProviderError::Response)?;
-            checkpoints.save(expected.as_ref(), Some(&next)).await?;
-            expected = Some(next);
+            if let Some(saved) = progress
+                .cursor
+                .as_ref()
+                .filter(|cursor| cursor.repository_id == repo.id)
+            {
+                progress.set_activity(SyncStage::Resuming, repo, saved.page, total);
+                progress.persist(checkpoints, &mut expected).await?;
+            }
+            let mut cursor = run.resume_page(repo, progress.cursor.as_ref()).await?;
+            progress.cursor = (cursor.page > 1).then(|| cursor.clone());
+            loop {
+                if slice_started.elapsed() >= SYNC_SLICE {
+                    progress.yielded = true;
+                    progress.set_activity(SyncStage::Paused, repo, cursor.page, total);
+                    progress.persist(checkpoints, &mut expected).await?;
+                    return Ok(progress);
+                }
+                progress.set_activity(SyncStage::Scanning, repo, cursor.page, total);
+                progress.persist(checkpoints, &mut expected).await?;
+                let next = run.sync_page(repo, &cursor).await?;
+                progress.report = run.report.clone();
+                let done = next.is_none();
+                if done {
+                    progress.completed.insert(repo.id);
+                }
+                progress.cursor = next.clone();
+                progress.set_activity(
+                    if done {
+                        SyncStage::UnitCompleted
+                    } else {
+                        SyncStage::PageSaved
+                    },
+                    repo,
+                    cursor.page,
+                    total,
+                );
+                progress.persist(checkpoints, &mut expected).await?;
+                let Some(next) = next else { break };
+                cursor = next;
+            }
         }
         Ok(progress)
     }
@@ -303,13 +333,26 @@ pub struct RepositorySync {
     pub started_at: DateTime<Utc>,
     completed: BTreeSet<u64>,
     pub report: SyncReport,
+    #[serde(default)]
+    cursor: Option<RepositoryCursor>,
+    #[serde(default, rename = "_yielded")]
+    yielded: bool,
+    // Optional, provider-independent progress for hosts that expose run activity.
+    #[serde(default, rename = "_activity")]
+    activity: Option<SyncActivity>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct RepositoryCursor {
+    repository_id: u64,
+    page: usize,
+    previous_tail: Option<u64>,
 }
 
 impl RepositorySync {
     fn resume(saved: Option<&Value>) -> Result<Self> {
         match saved {
             // Restart an unfinished sweep from the full-activity connector.
-            // Core retains the previous successful watermark until this sweep completes.
             Some(value) if value.get("heads").is_none() => {
                 serde_json::from_value(value.clone()).map_err(|_| ProviderError::Response)
             }
@@ -317,8 +360,33 @@ impl RepositorySync {
                 started_at: Utc::now(),
                 completed: BTreeSet::new(),
                 report: SyncReport::default(),
+                cursor: None,
+                yielded: false,
+                activity: None,
             }),
         }
+    }
+
+    fn set_activity(&mut self, stage: SyncStage, repo: &Repository, page: usize, total: usize) {
+        self.activity = Some(SyncActivity {
+            stage,
+            unit: repo.full_name.clone(),
+            page,
+            completed: self.completed.len(),
+            total,
+            counts: self.report.clone(),
+        });
+    }
+
+    async fn persist(
+        &self,
+        checkpoints: &dyn super::SyncCheckpoints,
+        expected: &mut Option<Value>,
+    ) -> Result<()> {
+        let next = serde_json::to_value(self).map_err(|_| ProviderError::Response)?;
+        checkpoints.save(expected.as_ref(), Some(&next)).await?;
+        *expected = Some(next);
+        Ok(())
     }
 }
 
@@ -333,95 +401,92 @@ struct SyncRun<'a> {
     report: SyncReport,
 }
 
-async fn stored_repositories(
-    storage: &dyn Storage,
-) -> Result<HashMap<String, HashMap<u64, DateTime<Utc>>>> {
-    let mut known = HashMap::<String, HashMap<u64, DateTime<Utc>>>::new();
-    let mut cursor = None;
-    loop {
-        let page = storage.list(ACTIVITY, cursor.as_deref(), 100).await?;
-        for record in page.records {
-            let data = record.data;
-            if !matches!(
-                data.get("pr_state").and_then(Value::as_str),
-                Some("merged" | "closed")
-            ) {
-                continue;
-            }
-            if let Some(((repo, number), updated)) = data
-                .get("repository")
-                .and_then(Value::as_str)
-                .zip(
-                    data.get("pr_number")
-                        .and_then(Value::as_str)
-                        .and_then(|number| number.parse().ok()),
-                )
-                .zip(data.get("source_updated_at").and_then(date))
-            {
-                known
-                    .entry(repo.to_owned())
-                    .or_default()
-                    .insert(number, updated);
-            }
-        }
-        cursor = page.next_cursor;
-        if cursor.is_none() {
-            return Ok(known);
-        }
-    }
-}
-
 impl SyncRun<'_> {
-    async fn sync_pulls(
-        &mut self,
-        repo: &Repository,
-        known: &HashMap<u64, DateTime<Utc>>,
-    ) -> Result<()> {
+    async fn pull_page(&self, repo: &Repository, page: usize) -> Result<Vec<Value>> {
         let path = format!("repos/{}/pulls", repo.full_name);
         let (sort, direction) = if self.since.is_some() {
             ("updated", "desc")
         } else {
             ("created", "asc")
         };
-        let query = [
-            ("state", "closed"),
-            ("sort", sort),
-            ("direction", direction),
-        ];
-        for page in 1.. {
-            let pulls: Vec<Value> = self.client.page(self.token, &path, &query, page).await?;
-            let mut done = pulls.len() < PAGE_SIZE;
-            let mut rows = Vec::new();
-            for pull in pulls {
-                let updated = date(&pull["updated_at"]).ok_or(ProviderError::Response)?;
-                if self.since.is_some_and(|since| updated < since) {
-                    done = true;
-                    break;
-                }
-                if pull["state"].as_str() != Some("closed")
-                    || pull["user"]["id"].as_u64() != Some(self.actor.id)
-                {
-                    continue;
-                }
-                let number = pull["number"]
-                    .as_u64()
-                    .filter(|n| *n > 0)
-                    .ok_or(ProviderError::Response)?;
-                if known.get(&number) == Some(&updated) {
-                    continue;
-                }
-                let detail: Value = self
-                    .client
-                    .get(self.token, &format!("{path}/{number}"), &[])
-                    .await?;
-                self.push(&mut rows, pull_row(repo, &detail, self.actor.id));
-            }
-            self.write(rows).await?;
-            if done {
-                break;
+        self.client
+            .page(
+                self.token,
+                &path,
+                &[
+                    ("state", "closed"),
+                    ("sort", sort),
+                    ("direction", direction),
+                ],
+                page,
+            )
+            .await
+    }
+
+    async fn resume_page(
+        &self,
+        repo: &Repository,
+        saved: Option<&RepositoryCursor>,
+    ) -> Result<RepositoryCursor> {
+        if let Some(cursor) = saved.filter(|cursor| {
+            cursor.repository_id == repo.id && cursor.page > 1 && cursor.previous_tail.is_some()
+        }) {
+            // GitHub's numbered pages can shift as pull requests are closed or reopened.
+            // Recheck the previous page before trusting the saved boundary.
+            let previous = self.pull_page(repo, cursor.page - 1).await?;
+            if previous.len() == PAGE_SIZE
+                && previous.last().and_then(|pull| pull["number"].as_u64()) == cursor.previous_tail
+            {
+                return Ok(cursor.clone());
             }
         }
-        Ok(())
+        Ok(RepositoryCursor {
+            repository_id: repo.id,
+            page: 1,
+            previous_tail: None,
+        })
+    }
+
+    async fn sync_page(
+        &mut self,
+        repo: &Repository,
+        cursor: &RepositoryCursor,
+    ) -> Result<Option<RepositoryCursor>> {
+        let pulls = self.pull_page(repo, cursor.page).await?;
+        let mut done = pulls.len() < PAGE_SIZE;
+        let tail = pulls.last().and_then(|pull| pull["number"].as_u64());
+        let mut rows = Vec::new();
+        for pull in pulls {
+            let updated = date(&pull["updated_at"]).ok_or(ProviderError::Response)?;
+            if self.since.is_some_and(|since| updated < since) {
+                done = true;
+                break;
+            }
+            if pull["state"].as_str() != Some("closed")
+                || pull["user"]["id"].as_u64() != Some(self.actor.id)
+            {
+                continue;
+            }
+            let number = pull["number"]
+                .as_u64()
+                .filter(|n| *n > 0)
+                .ok_or(ProviderError::Response)?;
+            let path = format!("repos/{}/pulls/{number}", repo.full_name);
+            let detail = self.client.get(self.token, &path, &[]).await?;
+            self.push(&mut rows, pull_row(repo, &detail, self.actor.id));
+        }
+        self.write(rows).await?;
+        if done {
+            return Ok(None);
+        }
+        let previous_tail = tail
+            .filter(|number| *number > 0)
+            .ok_or(ProviderError::Response)?;
+        Ok(Some(RepositoryCursor {
+            repository_id: repo.id,
+            page: cursor.page + 1,
+            previous_tail: Some(previous_tail),
+        }))
     }
 
     fn push(&mut self, rows: &mut Vec<(String, Data)>, row: Option<(String, Data)>) {
@@ -578,6 +643,91 @@ mod tests {
         assert_eq!(resumed.completed.len(), 2);
         assert_eq!(resumed.started_at, prior.started_at);
         assert_eq!(resumed.report, prior.report);
+    }
+
+    #[tokio::test]
+    async fn retry_resumes_inside_a_repository_without_rewriting_completed_pages() {
+        use crate::providers::pagination::{
+            SyncCheckpoints,
+            test_support::{Server, Store},
+        };
+
+        let pull = |number, author| {
+            json!({
+                "number": number, "state": "closed", "title": "Closed pull request",
+                "user": {"id": author}, "updated_at": "2026-12-02T09:00:00Z",
+                "closed_at": "2026-12-02T08:30:00Z", "merged_at": null,
+                "additions": 5, "deletions": 2, "comments": 0
+            })
+        };
+        let repositories: Vec<String> = std::iter::once("owner/first".to_owned())
+            .chain((2..=71).map(|id| format!("owner/repo-{id}")))
+            .collect();
+        let available = repositories
+            .iter()
+            .enumerate()
+            .map(|(index, name)| json!({"id": index + 1, "full_name": name, "private": false}))
+            .collect::<Vec<_>>();
+        let mut interruptions = 0;
+        let mut detail_requests = 0;
+        let server = Server::start(move |url| {
+            let page = url
+                .query_pairs()
+                .find(|(name, _)| name == "page")
+                .map(|(_, value)| value);
+            match (url.path(), page.as_deref()) {
+                ("/user", _) => (200, json!({"id": 9, "login": "author"})),
+                ("/user/repos", _) => (200, json!(available)),
+                ("/repos/owner/first/pulls", Some("1")) => {
+                    let rows: Vec<_> = (1..=100)
+                        .map(|number| pull(number, if number == 1 { 9 } else { 7 }))
+                        .collect();
+                    (200, json!(rows))
+                }
+                ("/repos/owner/first/pulls", Some("2")) if interruptions == 0 => {
+                    interruptions += 1;
+                    (502, json!({}))
+                }
+                ("/repos/owner/first/pulls", Some("2")) => (200, json!([pull(101, 9)])),
+                ("/repos/owner/first/pulls/1", _) => {
+                    detail_requests += 1;
+                    assert_eq!(
+                        detail_requests, 1,
+                        "the completed page must not fetch details again"
+                    );
+                    (200, pull(1, 9))
+                }
+                ("/repos/owner/first/pulls/101", _) => (200, pull(101, 9)),
+                (path, Some("1")) if path.starts_with("/repos/owner/repo-") => (200, json!([])),
+                path => panic!("Unexpected request {path:?}"),
+            }
+        });
+        let client = Client {
+            http: http_client().unwrap(),
+            api: server.url.clone(),
+        };
+        let store = Store::default();
+        let selection = || RepositorySelection {
+            repositories: &repositories,
+            since: None,
+        };
+        assert!(
+            client
+                .sync(&store, "9", "token", selection(), &store)
+                .await
+                .is_err()
+        );
+        let checkpoint = store.load().await.unwrap().unwrap();
+        assert_eq!(checkpoint["cursor"]["page"], 2);
+        assert_eq!(checkpoint["_activity"]["unit"], "owner/first");
+        assert_eq!(checkpoint["report"]["changed"], 1);
+        let done = client
+            .sync(&store, "9", "token", selection(), &store)
+            .await
+            .unwrap();
+        assert_eq!(done.report.changed, 2);
+        assert!(done.cursor.is_none());
+        assert_eq!(done.completed.len(), 71);
     }
 
     #[test]
