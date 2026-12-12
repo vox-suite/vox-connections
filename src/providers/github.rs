@@ -84,6 +84,8 @@ pub struct Repository {
     pub id: u64,
     pub full_name: String,
     pub private: bool,
+    #[serde(default, skip_serializing)]
+    default_branch: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -395,9 +397,16 @@ impl SyncRun<'_> {
             let name = branch["name"].as_str().ok_or(ProviderError::Response)?;
             let tip = commit_sha(&branch["commit"]).ok_or(ProviderError::Response)?;
             heads.insert(name.to_owned(), tip.to_owned());
-            if let Some(base) = previous
-                .and_then(|heads| heads.get(name))
-                .filter(|base| valid_sha(base))
+            // The saved default-branch head already covers its ancestors. A newly
+            // seen branch only needs the commits outside that history.
+            let base = previous.and_then(|heads| {
+                heads.get(name).or_else(|| {
+                    repo.default_branch
+                        .as_ref()
+                        .and_then(|default| heads.get(default))
+                })
+            });
+            if let Some(base) = base.filter(|base| valid_sha(base))
                 && (base == tip || self.compare_commits(repo, base, tip, seen).await?)
             {
                 continue;
@@ -653,6 +662,9 @@ mod tests {
 
         let mut first_attempt = true;
         let mut first_repo_requests = 0;
+        let base = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let tip = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let comparison = format!("/repos/owner/second/compare/{base}...{tip}");
         let pull = json!({
             "number": 1, "title": "First PR", "user": {"id": 9},
             "created_at": "2026-12-01T08:30:00Z", "updated_at": "2026-12-02T08:30:00Z",
@@ -664,7 +676,7 @@ mod tests {
                 200,
                 json!([
                     {"id": 1, "full_name": "owner/first", "private": false},
-                    {"id": 2, "full_name": "owner/second", "private": false}
+                    {"id": 2, "full_name": "owner/second", "private": false, "default_branch": "main"}
                 ]),
             ),
             "/repos/owner/first/branches" => {
@@ -675,7 +687,14 @@ mod tests {
             "/repos/owner/first/pulls" => (200, json!([pull])),
             "/repos/owner/first/pulls/1/commits" => (200, json!([])),
             "/repos/owner/first/pulls/1" => (200, pull.clone()),
-            "/repos/owner/second/branches" => (200, json!([])),
+            "/repos/owner/second/branches" => (
+                200,
+                json!([
+                    {"name": "main", "commit": {"sha": base}},
+                    {"name": "new", "commit": {"sha": tip}}
+                ]),
+            ),
+            path if path == comparison => (200, json!({"commits": []})),
             "/repos/owner/second/pulls" if first_attempt => {
                 first_attempt = false;
                 (502, json!({}))
@@ -689,7 +708,10 @@ mod tests {
         };
         let store = Store::default();
         let repositories = ["owner/first".into(), "owner/second".into()];
-        let branch_heads = BranchHeads::new();
+        let branch_heads = BranchHeads::from([(
+            "owner/second".into(),
+            BTreeMap::from([("main".into(), base.into())]),
+        )]);
         let selection = || RepositorySelection {
             repositories: &repositories,
             since: Some("2026-12-01T00:00:00Z".parse().unwrap()),
@@ -711,6 +733,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(resumed.heads.len(), 2);
+        assert_eq!(resumed.heads["owner/second"]["new"], tip);
         assert_eq!(resumed.started_at, prior.started_at);
         assert_eq!(resumed.report, prior.report);
     }
@@ -721,6 +744,7 @@ mod tests {
             id: 4,
             full_name: "vox-suite/vox-core".into(),
             private: true,
+            default_branch: None,
         };
         let sha = "0123456789abcdef0123456789abcdef01234567";
         let commit = json!({
