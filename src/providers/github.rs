@@ -92,11 +92,17 @@ struct Actor {
     login: String,
 }
 
-pub struct Client(HttpClient);
+pub struct Client {
+    http: HttpClient,
+    api: String,
+}
 
 impl Client {
     pub fn new() -> Result<Self> {
-        Ok(Self(http_client()?))
+        Ok(Self {
+            http: http_client()?,
+            api: API.into(),
+        })
     }
 
     pub async fn link(&self, pat: &str) -> Result<LinkedAccount> {
@@ -144,16 +150,22 @@ impl Client {
         storage: &dyn Storage,
         account_id: &str,
         token: &str,
-        repos: &[String],
-        since: Option<DateTime<Utc>>,
-        branch_heads: &mut BranchHeads,
-    ) -> Result<SyncReport> {
+        selection: RepositorySelection<'_>,
+        checkpoints: &dyn super::SyncCheckpoints,
+    ) -> Result<RepositorySync> {
+        let RepositorySelection {
+            repositories: repos,
+            since,
+            branch_heads,
+        } = selection;
+        let mut expected = checkpoints.load().await?;
+        let mut progress = RepositorySync::resume(expected.as_ref())?;
         let actor = self.actor(token).await?;
         if actor.id.to_string() != account_id {
             return Err(ProviderError::AccountMismatch);
         }
         if repos.is_empty() {
-            return Ok(SyncReport::default());
+            return Ok(progress);
         }
         let available = self.repositories(token).await?;
         let repos: Vec<_> = repos
@@ -175,25 +187,34 @@ impl Client {
             storage,
             resource,
             fence: storage.begin_sync().await?,
-            report: SyncReport::default(),
+            report: std::mem::take(&mut progress.report),
         };
-        // On a retry, skip GitHub detail requests for records already written by the interrupted run.
-        let mut stored = if since.is_none() {
+        // Reuse details already written by an interrupted backfill.
+        let mut stored = if since.is_none()
+            && repos
+                .iter()
+                .any(|repo| !progress.heads.contains_key(&repo.full_name))
+        {
             stored_repositories(storage).await?
         } else {
             HashMap::new()
         };
-        let mut next_heads = BranchHeads::new();
         for repo in repos {
+            if progress.heads.contains_key(&repo.full_name) {
+                continue;
+            }
             let mut known = stored.remove(&repo.full_name).unwrap_or_default();
             let heads = run
                 .sync_commits(repo, &mut known.commits, branch_heads.get(&repo.full_name))
                 .await?;
-            next_heads.insert(repo.full_name.clone(), heads);
             run.sync_pulls(repo, &mut known).await?;
+            progress.heads.insert(repo.full_name.clone(), heads);
+            progress.report = run.report.clone();
+            let next = serde_json::to_value(&progress).map_err(|_| ProviderError::Response)?;
+            checkpoints.save(expected.as_ref(), Some(&next)).await?;
+            expected = Some(next);
         }
-        *branch_heads = next_heads;
-        Ok(run.report)
+        Ok(progress)
     }
 
     async fn actor(&self, pat: &str) -> Result<Actor> {
@@ -211,8 +232,8 @@ impl Client {
         query: &[(&str, &str)],
     ) -> Result<T> {
         let response = self
-            .0
-            .get(format!("{API}/{path}"))
+            .http
+            .get(format!("{}/{path}", self.api))
             .query(query)
             .bearer_auth(token)
             .header("Accept", "application/vnd.github+json")
@@ -278,6 +299,30 @@ impl Client {
             }
         }
         Ok(rows)
+    }
+}
+
+/// Progress from one sweep of the selected repositories. Even an empty heads map for a
+/// repository marks that repository as complete.
+#[derive(Serialize, Deserialize)]
+pub struct RepositorySync {
+    pub started_at: DateTime<Utc>,
+    pub heads: BranchHeads,
+    pub report: SyncReport,
+}
+
+impl RepositorySync {
+    fn resume(saved: Option<&Value>) -> Result<Self> {
+        match saved {
+            Some(value) => {
+                serde_json::from_value(value.clone()).map_err(|_| ProviderError::Response)
+            }
+            None => Ok(Self {
+                started_at: Utc::now(),
+                heads: BranchHeads::new(),
+                report: SyncReport::default(),
+            }),
+        }
     }
 }
 
@@ -600,6 +645,75 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[tokio::test]
+    async fn retry_skips_completed_repositories_and_keeps_the_original_watermark() {
+        use crate::providers::SyncCheckpoints;
+        use crate::providers::pagination::test_support::{Server, Store};
+
+        let mut first_attempt = true;
+        let mut first_repo_requests = 0;
+        let pull = json!({
+            "number": 1, "title": "First PR", "user": {"id": 9},
+            "created_at": "2026-12-01T08:30:00Z", "updated_at": "2026-12-02T08:30:00Z",
+            "state": "open", "additions": 3, "deletions": 1
+        });
+        let server = Server::start(move |url| match url.path() {
+            "/user" => (200, json!({"id": 9, "login": "author"})),
+            "/user/repos" => (
+                200,
+                json!([
+                    {"id": 1, "full_name": "owner/first", "private": false},
+                    {"id": 2, "full_name": "owner/second", "private": false}
+                ]),
+            ),
+            "/repos/owner/first/branches" => {
+                first_repo_requests += 1;
+                assert_eq!(first_repo_requests, 1);
+                (200, json!([]))
+            }
+            "/repos/owner/first/pulls" => (200, json!([pull])),
+            "/repos/owner/first/pulls/1/commits" => (200, json!([])),
+            "/repos/owner/first/pulls/1" => (200, pull.clone()),
+            "/repos/owner/second/branches" => (200, json!([])),
+            "/repos/owner/second/pulls" if first_attempt => {
+                first_attempt = false;
+                (502, json!({}))
+            }
+            "/repos/owner/second/pulls" => (200, json!([])),
+            path => panic!("Unexpected request {path}"),
+        });
+        let client = Client {
+            http: http_client().unwrap(),
+            api: server.url.clone(),
+        };
+        let store = Store::default();
+        let repositories = ["owner/first".into(), "owner/second".into()];
+        let branch_heads = BranchHeads::new();
+        let selection = || RepositorySelection {
+            repositories: &repositories,
+            since: Some("2026-12-01T00:00:00Z".parse().unwrap()),
+            branch_heads: &branch_heads,
+        };
+
+        assert!(
+            client
+                .sync(&store, "9", "token", selection(), &store)
+                .await
+                .is_err()
+        );
+        let prior = RepositorySync::resume(store.load().await.unwrap().as_ref()).unwrap();
+        assert!(prior.heads.contains_key("owner/first"));
+        assert!(!prior.heads.contains_key("owner/second"));
+        assert_eq!(prior.report.changed, 1);
+        let resumed = client
+            .sync(&store, "9", "token", selection(), &store)
+            .await
+            .unwrap();
+        assert_eq!(resumed.heads.len(), 2);
+        assert_eq!(resumed.started_at, prior.started_at);
+        assert_eq!(resumed.report, prior.report);
+    }
 
     #[test]
     fn commit_and_pr_store_metadata_with_distinct_keys() {

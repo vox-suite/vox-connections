@@ -8,7 +8,7 @@ use crate::{
 pub struct RepositorySelection<'a> {
     pub repositories: &'a [String],
     pub since: Option<DateTime<Utc>>,
-    pub branch_heads: &'a mut BranchHeads,
+    pub branch_heads: &'a BranchHeads,
 }
 
 pub(super) static FUNCTIONS: &[RegisteredFunction] = &[
@@ -64,16 +64,10 @@ impl SyncRepositories {
         account: &str,
         token: &str,
         selection: RepositorySelection<'_>,
-    ) -> Result<SyncReport> {
+        checkpoints: &dyn super::super::SyncCheckpoints,
+    ) -> Result<RepositorySync> {
         client
-            .sync(
-                storage,
-                account,
-                token,
-                selection.repositories,
-                selection.since,
-                selection.branch_heads,
-            )
+            .sync(storage, account, token, selection, checkpoints)
             .await
     }
 }

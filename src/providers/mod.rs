@@ -60,7 +60,7 @@ pub struct LinkedAccount {
     pub tokens: Tokens,
 }
 
-#[derive(Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SyncReport {
     pub fetched: usize,
     pub changed: usize,
