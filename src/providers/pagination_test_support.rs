@@ -28,6 +28,15 @@ pub struct Server {
 
 impl Server {
     pub fn start(mut respond: impl FnMut(&Url) -> (u16, Value) + Send + 'static) -> Self {
+        Self::start_with_headers(move |url| {
+            let (status, body) = respond(url);
+            (status, Vec::new(), body)
+        })
+    }
+
+    pub fn start_with_headers(
+        mut respond: impl FnMut(&Url) -> (u16, Vec<(&'static str, String)>, Value) + Send + 'static,
+    ) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let stop = Arc::new(AtomicBool::new(false));
@@ -52,9 +61,18 @@ impl Server {
                         break;
                     }
                 }
-                let (status, value) = respond(&url);
+                let (status, headers, value) = respond(&url);
                 let body = value.to_string();
-                write!(stream, "HTTP/1.1 {status} fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+                write!(
+                    stream,
+                    "HTTP/1.1 {status} fixture\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    body.len()
+                )
+                .unwrap();
+                for (name, value) in headers {
+                    write!(stream, "{name}: {value}\r\n").unwrap();
+                }
+                write!(stream, "\r\n{body}").unwrap();
             }
         });
         Self {

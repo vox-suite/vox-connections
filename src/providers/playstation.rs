@@ -13,6 +13,7 @@ pub const MODULE: &str = "playstation";
 pub const GAMES: &str = "games";
 
 const SCOPE: &str = "psn:mobile.v2.core psn:clientapp";
+const PS_APP_CALLBACK: &str = "com.scee.psxandroid.scecompcall://redirect";
 const PAGE_SIZE: usize = 100;
 mod titles;
 
@@ -156,7 +157,7 @@ impl Client {
             .map(|(_, value)| value.into_owned())
             .ok_or(ProviderError::ReconnectRequired)?;
         redirect.set_query(None);
-        if redirect != self.redirect {
+        if !matches_callback(&self.redirect, &redirect) {
             return Err(ProviderError::Authorization);
         }
         let (tokens, identity) = self
@@ -256,6 +257,15 @@ impl Client {
         self.sync_titles(storage, account_id, token, checkpoints)
             .await
     }
+}
+
+fn matches_callback(expected: &Url, actual: &Url) -> bool {
+    if expected == actual {
+        return true;
+    }
+    // Sony can return the PS App callback with a slash after the host.
+    expected.as_str() == PS_APP_CALLBACK
+        && actual.as_str().strip_suffix('/') == Some(PS_APP_CALLBACK)
 }
 
 fn valid_account_id(id: &str) -> bool {
