@@ -1,18 +1,24 @@
-# Vox Connections storage contract
+# Vox Connections
 
-Vox Connections defines module manifests, field validation, and the Rust interface a module uses to store its records. The contract has no database driver. Core supplies the scoped handle.
+Connections lets Vox bring activity from external accounts into the product. Its provider clients fetch records such as Spotify plays, PlayStation playtime, calendar events, and GitHub activity. [Vox Core](https://github.com/vox-suite/vox-core) manages linked credentials and permissions, writes records through scoped storage, and can publish permitted activity to **Timeline**. [Vox Desktop](https://github.com/vox-suite/vox-desktop) is where users link accounts and manage sync.
 
-Run `cargo check --locked` to verify the library builds. The [data type specification](docs/data-types.md) lists the supported JSON types and their storage mappings.
+## Get started from source
 
-## Providers
+With Rust and Cargo installed, run these commands from the repository root:
 
-| Connector | Sign-in | Resource |
-| --- | --- | --- |
-| Spotify | Authorization code with PKCE and the `user-read-recently-played` scope | `spotify/playback` stores the latest window of up to 50 reported plays per sync. Each play uses the linked account, track ID, and `played_at` for its provider key. Track length is metadata. |
-| PlayStation | NPSSO exchange using a configured Sony client ID, secret, and registered redirect URI | `playstation/games` stores per-title totals for PS5 and PS4, with optional first and last played timestamps reported by PSN. The connector reads up to 20 pages of 100 titles. |
+```sh
+cargo check --locked
+cargo test --locked
+```
 
-The host provisions each provider's `manifest()` through Core, grants read and write access to its resource, then passes that `Storage` handle to `sync`. On subsequent syncs it reopens the same instance and uses the account ID verified during linking. Both providers verify the account before writing. Core returns stable record references and saves outbox changes for downstream consumers.
+This is a Rust library. The tests exercise provider and storage contracts with local fixtures. For a full account-linking or sync test, run [Vox Core](https://github.com/vox-suite/vox-core#get-started-from-source) and configure the provider there.
 
-The host keeps Spotify's pending `Authorization` server-side, ties it to the initiating user, and consumes it once. The host stores issued tokens in its credential store and persists rotated refresh tokens before syncing. Provider credentials and NPSSO tokens belong outside the resource tables.
+## How a connector fits into Vox
 
-Spotify requires deleting a user's personal data on disconnect and restricts using Spotify Content as model input. A deployed integration needs account disconnect and data removal before enabling Spotify sync. [Spotify Developer Policy](https://developer.spotify.com/policy)
+1. The connector declares its resources, fields, and capabilities. See the [data type specification](docs/data-types.md) for field validation and storage mappings.
+2. Core verifies the linked account and grants a storage handle scoped to that account. The connector fetches or imports records through its declared operations.
+3. Core uses stable provider keys to reconcile records across runs and can deliver permitted changes to Timeline via a module link.
+
+Spotify imports reported listening history using its playback scope. PlayStation sync reads per-title totals and reported play times for PS5 and PS4. Provider credentials and setup tokens are managed by Core’s credential store, outside the connector’s activity records. See [Core’s connector configuration](https://github.com/vox-suite/vox-core#api-and-connector-configuration) for setup details.
+
+Spotify’s rules on data deletion and model use are documented in the [Spotify Developer Policy](https://developer.spotify.com/policy).
